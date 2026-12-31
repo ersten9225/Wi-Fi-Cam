@@ -39,8 +39,8 @@ jobs:
               applicationId 'org.example.cam'
               minSdk 24
               targetSdk 29
-              versionCode 1
-              versionName '1.0'
+              versionCode 2
+              versionName '1.1'
               ndk { abiFilters 'armeabi-v7a' }
             }
             lint { checkReleaseBuilds false }
@@ -59,6 +59,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
             <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
             <application android:label="WiFi Cam" android:usesCleartextTraffic="true"
                 android:name="com.chaquo.python.android.PyApplication">
@@ -71,6 +72,7 @@ jobs:
                   <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <activity android:name=".RestartActivity" android:process=":restart"/>
             </application>
           </manifest>
           EOF
@@ -78,34 +80,163 @@ jobs:
           cat > app/src/main/java/org/example/cam/MainActivity.java <<'EOF'
           package org.example.cam;
 
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.view.WindowManager;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.Color;
+          import android.net.wifi.WifiManager;
+          import android.os.*;
+          import android.view.*;
           import android.webkit.*;
+          import android.widget.*;
           import com.chaquo.python.Python;
 
           public class MainActivity extends Activity {
             private static boolean started;
+            private static final String URL = "http://127.0.0.1:4000";
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private WebView web;
+            private LinearLayout panel;
+            private boolean full, seenMotion;
+            private long lastChange;
+            private WifiManager.WifiLock lock;
+
+            // returns 1: frame changed, 0: same frame, -1: no video
+            private static final String CHECK =
+              "(function(){var i=document.querySelector('img');if(!i||!i.naturalWidth)return -1;"
+              + "var c=document.createElement('canvas');c.width=64;c.height=48;"
+              + "var x=c.getContext('2d');x.drawImage(i,0,0,64,48);var d=c.toDataURL();"
+              + "var r=d===window.prev?0:1;window.prev=d;return r;})()";
+
+            private final Runnable watchdog = new Runnable() {
+              @Override public void run() {
+                web.evaluateJavascript(CHECK, v -> {
+                  long now = SystemClock.elapsedRealtime();
+                  if ("1".equals(v)) {
+                    if (lastChange != 0) seenMotion = true;
+                    lastChange = now;
+                  } else if (seenMotion && now - lastChange > 15000) {
+                    seenMotion = false;
+                    startActivity(new Intent(MainActivity.this, RestartActivity.class)
+                        .putExtra("pid", android.os.Process.myPid()));
+                  }
+                });
+                if (full) applyFull();
+                handler.postDelayed(this, 3000);
+              }
+            };
 
             @Override
             protected void onCreate(Bundle state) {
               super.onCreate(state);
               getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              lock = ((WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE))
+                  .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "cam");
+              lock.acquire();
               if (!started) {
                 started = true;
                 new Thread(() -> Python.getInstance().getModule("run").callAttr("start")).start();
               }
-              WebView web = new WebView(this);
+              web = new WebView(this);
               web.getSettings().setJavaScriptEnabled(true);
               web.setWebViewClient(new WebViewClient() {
-                @Override
-                public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                  if (r.isForMainFrame())
-                    v.postDelayed(() -> v.loadUrl("http://127.0.0.1:4000"), 2000);
+                @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                  if (r.isForMainFrame()) v.postDelayed(() -> v.loadUrl(URL), 2000);
+                }
+                @Override public void onPageFinished(WebView v, String url) {
+                  if (full) applyFull();
                 }
               });
-              setContentView(web);
-              web.loadUrl("http://127.0.0.1:4000");
+
+              panel = new LinearLayout(this);
+              panel.setOrientation(LinearLayout.VERTICAL);
+              Button big = new Button(this);
+              big.setText("ПОЛНЫЙ ЭКРАН");
+              big.setTextSize(22);
+              big.setTextColor(Color.WHITE);
+              big.setBackgroundColor(Color.rgb(46, 125, 50));
+              big.setPadding(40, 40, 40, 40);
+              big.setOnFocusChangeListener((v, f) ->
+                  v.setBackgroundColor(f ? Color.rgb(76, 175, 80) : Color.rgb(46, 125, 50)));
+              big.setOnClickListener(v -> setFull(true));
+              Button about = new Button(this);
+              about.setText("О приложении");
+              about.setOnClickListener(v -> new AlertDialog.Builder(this)
+                  .setTitle("О приложении")
+                  .setMessage("Версия приложения: 1.1\nАвтор: Человек Разумный aka ersten92.\n31.12.2026")
+                  .setPositiveButton("OK", null).show());
+              panel.addView(big);
+              panel.addView(about);
+
+              FrameLayout root = new FrameLayout(this);
+              root.addView(web);
+              FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+              p.setMargins(0, 30, 30, 0);
+              root.addView(panel, p);
+              setContentView(root);
+              big.requestFocus();
+              web.setOnTouchListener((v, e) -> {
+                if (full && e.getAction() == MotionEvent.ACTION_UP) setFull(false);
+                return full;
+              });
+              web.loadUrl(URL);
+              if (getPreferences(MODE_PRIVATE).getBoolean("full", false)) setFull(true);
+              handler.postDelayed(watchdog, 3000);
+            }
+
+            private void setFull(boolean on) {
+              full = on;
+              getPreferences(MODE_PRIVATE).edit().putBoolean("full", on).apply();
+              panel.setVisibility(on ? View.GONE : View.VISIBLE);
+              getWindow().getDecorView().setSystemUiVisibility(on
+                  ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY : 0);
+              if (on) applyFull();
+              else web.evaluateJavascript("var s=document.getElementById('fs');if(s)s.remove();", null);
+            }
+
+            private void applyFull() {
+              web.evaluateJavascript("if(!document.getElementById('fs')){var s=document.createElement('style');"
+                  + "s.id='fs';s.textContent='img{position:fixed!important;left:0;top:0;width:100vw!important;"
+                  + "height:100vh!important;max-width:none!important;object-fit:contain;background:#000;"
+                  + "z-index:99999}body{overflow:hidden}';document.head.appendChild(s);}", null);
+            }
+
+            @Override
+            public boolean dispatchKeyEvent(KeyEvent e) {
+              int k = e.getKeyCode();
+              if (full && (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_DPAD_CENTER
+                  || k == KeyEvent.KEYCODE_ENTER)) {
+                if (e.getAction() == KeyEvent.ACTION_UP) setFull(false);
+                return true;
+              }
+              return super.dispatchKeyEvent(e);
+            }
+
+            @Override
+            protected void onDestroy() {
+              handler.removeCallbacks(watchdog);
+              if (lock.isHeld()) lock.release();
+              super.onDestroy();
+            }
+          }
+          EOF
+
+          cat > app/src/main/java/org/example/cam/RestartActivity.java <<'EOF'
+          package org.example.cam;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+
+          public class RestartActivity extends Activity {
+            @Override
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              android.os.Process.killProcess(getIntent().getIntExtra("pid", -1));
+              startActivity(new Intent(this, MainActivity.class)
+                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+              finish();
+              Runtime.getRuntime().exit(0);
             }
           }
           EOF
