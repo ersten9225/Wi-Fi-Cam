@@ -162,7 +162,7 @@ jobs:
               about.setText("О приложении");
               about.setOnClickListener(v -> new AlertDialog.Builder(this)
                   .setTitle("О приложении")
-                  .setMessage("Версия приложения: 1.1\nАвтор: Человек Разумный aka ersten92.\n31.12.2026")
+                  .setMessage("Версия приложения: 1.1\nАвтор: Человек Разумный aka ersten92.\n31.12.2026\n\nРазработано при поддержке Лехи, Юрия, Олега и Барсика. Котельная №8, с наступающим Новым 2027 годом!")
                   .setPositiveButton("OK", null).show());
               panel.addView(big);
               panel.addView(about);
