@@ -1,0 +1,129 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/org/example/cam app/src/main/python
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'com.chaquo.python' version '16.0.0' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+            id 'com.chaquo.python'
+          }
+          android {
+            namespace 'org.example.cam'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'org.example.cam'
+              minSdk 24
+              targetSdk 29
+              versionCode 1
+              versionName '1.0'
+              ndk { abiFilters 'armeabi-v7a' }
+            }
+            lint { checkReleaseBuilds false }
+          }
+          chaquopy {
+            defaultConfig {
+              version = '3.11'
+              pip {
+                install 'aiohttp==3.10.10'
+                install 'aiopppp==0.2.3'
+              }
+            }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="WiFi Cam" android:usesCleartextTraffic="true"
+                android:name="com.chaquo.python.android.PyApplication">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden"
+                  android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/org/example/cam/MainActivity.java <<'EOF'
+          package org.example.cam;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import com.chaquo.python.Python;
+
+          public class MainActivity extends Activity {
+            private static boolean started;
+
+            @Override
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              if (!started) {
+                started = true;
+                new Thread(() -> Python.getInstance().getModule("run").callAttr("start")).start();
+              }
+              WebView web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                  if (r.isForMainFrame())
+                    v.postDelayed(() -> v.loadUrl("http://127.0.0.1:4000"), 2000);
+                }
+              });
+              setContentView(web);
+              web.loadUrl("http://127.0.0.1:4000");
+            }
+          }
+          EOF
+
+          cat > app/src/main/python/run.py <<'EOF'
+          import asyncio, runpy, signal, sys
+
+          def start():
+              # signal handlers are not allowed outside the main thread
+              signal.signal = lambda *a, **k: None
+              signal.set_wakeup_fd = lambda *a, **k: -1
+              asyncio.unix_events._UnixSelectorEventLoop.add_signal_handler = lambda *a, **k: None
+              sys.argv = ["aiopppp", "-u", "admin", "-p", "6666"]
+              runpy.run_module("aiopppp", run_name="__main__")
+          EOF
+
+      - run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wificam-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
